@@ -597,19 +597,22 @@ Rules:
 Return the full Proposal object with only the timeslot field populated.
 """
 
-course_agent = Agent(
-    model="gemini-...",
-    output_type=Proposal,
-    deps_type=Deps,
-    system_prompt=SYSTEM_PROMPT,
-)
+# course_agent = Agent(
+#     model="gemini-...",
+#     output_type=Proposal,
+#     deps_type=Deps,
+#     system_prompt=SYSTEM_PROMPT,
+# )
 
 class CourseAgent(BaseAgent):
-    def __init__(self):
-        super().__init__(
-            name="CourseAgent",
-            priority=40,
-            agent=course_agent,
+    def __init__(self, model):
+        super().__init__(name="CourseAgent", priority=40, model)
+
+        self_agent = Agent(
+            model=model,
+            deps_type=Deps,
+            output_type=Proposal
+            system_prompt = SYSTEM_PROMPT
         )
 
     def is_competent_for(self, ledger: AuctionLedger) -> Optional[Proposal]:

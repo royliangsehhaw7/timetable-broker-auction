@@ -1,75 +1,65 @@
-import asyncio
 from typing import List, Optional
+from core.logger import logger
+
 from core.deps import Deps
 from agents.base_agent import BaseAgent
+from agents.policy_agent import PolicyAgent
+
+MAX_RETRIES = 5
 
 class Controller():
-    async def run_broker_auction(deps: Deps, agents: List[BaseAgent], max_cycles: int = 50):
-        """
-        The Broker-Auction control loop.
-
-        Phases per cycle:
-        1. Completion check — has the market cleared?
-        2. Call for bids — which agents see actionable work?
-        3. Stagnation check — is the system deadlocked?
-        4. Arbitration — who has the highest priority bid?
-        5. Contract execution — winning agent modifies the Ledger.
-        """
+    async def run_broker_auction(self, deps: Deps, agents: List[BaseAgent], max_cycles: int = 200):
         cycle = 0
 
         while cycle < max_cycles:
 
-            # PHASE 1: COMPLETION CHECK
-            # The market closes when every Proposal on the Ledger is confirmed.
+            # -- Phase 1 : Completion Check
             if deps.ledger.is_auction_complete():
-                print(f"[MARKET CLOSED] Schedule finalized in {cycle} cycles.")
+                logger.info(f"[MARKET CLOSED] Finalized in {cycle} cycles.")
                 return deps.ledger.get_all_lots()
 
-            # PHASE 2: CALL FOR BIDS
-            # Each agent inspects the Ledger independently.
-            # An agent returns a Proposal if it has domain expertise to advance it.
-            # An agent returns None if it sees no actionable work.
-            active_bids = []
-            for agent in agents:
-                target_proposal = agent.is_competent_for(deps.ledger)
-                if target_proposal is not None:
-                    active_bids.append((agent, target_proposal))
+            # -- Phase 2: Call for bids
+            active_bids = [
+                (agent, proposal) for agent in agents if (proposal := agent.submit_bid(deps.ledger)) is not None
+            ]
 
-            # PHASE 3: STAGNATION CHECK
-            # No bids means no agent sees any work to do.
-            # This indicates a deadlock or an unhandled Ledger state.
+            # -- Phase 3: Stagnation Check
             if not active_bids:
-                print("[AUCTION STALLED] No agents competent for current Ledger state.")
-                print("[AUDIT] Current Ledger snapshot:")
-                for p in deps.ledger.get_all_lots():
-                    print(f"  - {p.course_id}: timeslot={p.timeslot}, "
-                        f"room={p.room_id}, lecturer={p.lecturer_id}, "
-                        f"confirmed={p.confirmed}")
+                logger.critical("[AUCTION STALLED] No bids. Deadlock.")
                 break
 
-            # PHASE 4: ARBITRATION
-            # The highest-priority bidder wins unconditionally.
-            # If two agents bid on different proposals, priority still decides
-            # which work gets done this cycle. The other proposal waits.
-            winning_agent, winning_proposal = max(
-                active_bids, key=lambda bid: bid[0].priority
+            # -- Phase 4: Arbiration
+            # winning_agent, winning_proposal = max(
+            #     active_bids, key=lambda bid: bid[0].priority
+            # )
+            winning_bid = max([(agent.priority, agent, proposal) for agent, proposal in active_bids])
+            _, winning_agent, winning_proposal = winning_bid            
+            logger.info(
+                f"[Cycle {cycle:03}] BIDS: {[f'{a.name}({a.priority})' for a, _ in active_bids]} | "
+                f"WINNER: {winning_agent.name} | Target: {winning_proposal.course_id}"
             )
 
-            print(f"[Cycle {cycle:03}] BIDS: "
-                f"{[f'{a.name}({a.priority})' for a, _ in active_bids]}")
-            print(f"[Cycle {cycle:03}] WINNER: {winning_agent.name} | "
-                f"Target: {winning_proposal.course_id}")
+            # -- Phase 5: Contract Execution
+            result, thinking = await winning_agent.run(winning_proposal, deps)
+            if thinking is not None:
+                logger.info(f"THINKING :: {thinking.strip()}")
 
-            # PHASE 5: CONTRACT EXECUTION
-            # The winning agent is granted full read/write access to the Ledger
-            # via the deps context object. It calls the LLM, processes the result,
-            # and writes the updated Proposal back to the Ledger.
-            await winning_agent.run(winning_proposal, deps)
+            # -- Phase 6: Ledger Write
+            if isinstance(winning_agent, PolicyAgent) and not result.confirmed:
+                result.retry_count += 1
+                logger.warning(
+                    f"[Cycle {cycle:03}] ERASER | {result.course_id} | "
+                    f"Attempt {result.retry_count}/{MAX_RETRIES}"
+                )
+                if result.retry_count >= MAX_RETRIES:
+                    deps.ledger.mark_unresolvable(result)
+                    logger.critical(f"[Cycle {cycle:03}] UNRESOLVABLE | {result.course_id}")
+                else:
+                    deps.ledger.send_to_back(result)
+            else:
+                deps.ledger.update_entry(result)
 
             cycle += 1
 
         if cycle >= max_cycles:
-            print(f"[CRITICAL] Auction timeout at {max_cycles} cycles. "
-                f"Possible infinite rejection loop in Eraser Protocol.")
-            unconfirmed = [p for p in deps.ledger.get_all_lots() if not p.confirmed]
-            print(f"[CRITICAL] {len(unconfirmed)} proposals unresolved.")
+            logger.critical(f"[TIMEOUT] Auction reached {max_cycles} cycle limit.")

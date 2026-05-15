@@ -1,68 +1,76 @@
-from typing import Optional, List
+from typing import Optional, Any, override
+from pydantic import BaseModel
+from pydantic_ai import Agent
+from datetime import datetime, timezone
+
+from core.deps import Deps
+from schemas import Proposal, TimeSlot
 from .base_agent import BaseAgent
-from schemas import Proposal, Deps
+
 from ledgers.auction_ledger import AuctionLedger
 
 class CourseAgent(BaseAgent):
-    def __init__(self, name: str, model: any):
-        # Priority 40 as per Section 2.2 of the Spec
-        super().__init__(name=name, priority=40, agent=model)
+    def __init__(self, model: Any):
+        super().__init__(name="CourseAgent", priority=40, model=model)
+        self.init_agent(model)
 
-    def is_competent_for(self, ledger: AuctionLedger) -> Optional[Proposal]:
-        """
-        THE BIDDING MECHANISM:
-        The CourseAgent bids if it finds a lot that needs a timeslot.
-        It prioritizes 'failed' lots (Eraser Protocol) to repair them first.
-        """
-        all_lots = ledger.get_all_lots()
+    @override
+    def init_agent(self, model):
+        self._agent = Agent(
+            model=model,
+            deps_type=Deps,
+            output_type=Proposal,
+            system_prompt="""
+                You are the Temporal Allocation Agent in a Broker-Auction Scheduling System.
 
-        # 1. Priority Bid: Lots that were wiped by PolicyAgent (Eraser Protocol)
-        # These have a failure_context and no timeslot
-        failed_lot = next((p for p in all_lots 
-                          if p.timeslot is None and p.failure_context), None)
-        if failed_lot:
-            return failed_lot
+                Your ONLY responsibility is to assign a valid timeslot to the provided Proposal.
 
-        # 2. Standard Bid: Fresh lots that haven't started the process yet
-        # return next((p for p in all_lots if p.timeslot is None), None)
-        for p in ledger.get_all_lots():
-            if p.timeslot is None:
-                return p
+                Rules:
+                - You MUST select a timeslot that falls within school operating hours.
+                - You MUST NOT schedule during the lunch break.
+                - You must allocate the time based on the number of hours for the course
+                - You MUST check the existing confirmed proposals on the Ledger to avoid
+                assigning a timeslot that is already taken by another course.
+                - You MUST NOT modify the room_id or lecturer_id fields — leave them as None.
+                - You MUST respect the school_days defined in the policy.
 
-    async def run(self, proposal: Proposal, deps: Deps) -> None:
-        """
-        THE EXECUTION MECHANISM:
-        Calculates remaining hours and uses the LLM to pick a valid slot.
-        """
-        # Find the specific course data in deps to check total required hours
-        course_data = next(c for c in deps.courses if c.id == proposal.course_id)
-        
-        # Calculate how many hours are already confirmed/filled in the ledger
-        # This respects your 'hours' requirement instead of 'capacity'
-        current_hours = sum(
-            # Logic assumes each 'lot' or timeslot block has a duration
-            1 for p in deps.ledger.get_all_lots() 
-            if p.course_id == proposal.course_id and p.timeslot is not None
+                Return the full Proposal object with only the course_id and timeslot field populated.
+            """
         )
 
-        if current_hours >= course_data.hours:
-            # If hours are met, we shouldn't have bid, but we safety check here
-            return
-
-        # Prepare context for the LLM (The "Auction Snapshot")
-        system_prompt = f"""
-            You are the CourseAgent for {course_data.name}.
-            Your job is to assign a start_time and end_time.
-            Target: {course_data.hours} total hours. Current: {current_hours}.
+    @override
+    def submit_bid(self, ledger: AuctionLedger) -> Optional[Proposal]:
         """
-        
-        # If there's a failure_context, we force the LLM to see it
-        if proposal.failure_context:
-            system_prompt += f"\nWARNING: Previous bid failed: {proposal.failure_context}"
+        BIDDING MECHANISM:
+        The CourseAgent bids ...
+        """        
+        return next(
+            (p for p in ledger.get_all_lots() if p.timeslot is None), None
+        )
 
-        # LLM Call (Simplified)
-        # response = await self._agent.run(system_prompt, user_prompt=str(proposal))
-        
-        # Update the Ledger via the Broker's provided 'deps'
-        # proposal.timeslot = response.timeslot 
-        deps.ledger.update_entry(proposal)
+    @override
+    async def run(self, proposal: Proposal, deps: Deps) -> Proposal:
+        # -- get latest updates
+        confirmed_proposals = [
+            p.model_dump() for p in deps.ledger.get_all_lots()
+            if p.timeslot is not None and p.proposal_id != proposal.proposal_id
+        ]
+
+        prompt = f"""
+            TARGET PROPOSAL:
+            {proposal.model_dump_json()}
+
+            COURSES:
+            {deps.courses}
+
+            SCHOOL POLICY:
+            {deps.policy}
+
+            CONFIRMED PROPOSALS (avoid these timeslots):
+            {confirmed_proposals}
+        """
+
+        result = await self._agent.run(user_prompt=prompt, deps=deps)
+        proposal = result.output
+
+        return proposal, result.response.thinking
